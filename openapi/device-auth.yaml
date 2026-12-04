@@ -1,0 +1,579 @@
+openapi: 3.0.3
+info:
+  title: Cognito Device Authorization Grant API
+  version: 1.0.0
+  description: |
+    OAuth 2.0 Device Authorization Grant ([RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628)) on Amazon Cognito.
+
+    1. The device calls `POST /device/code` and shows the returned `user_code` or `verification_uri_complete`.
+    2. The user opens the link in an app where they are signed in, checks the code and calls `POST /device/authorize`.
+    3. The device polls `POST /device/token` every `interval` seconds until it receives tokens.
+
+    The approval depends on the user type:
+
+    - **Native users** (local Cognito users) send only `user_code`. The API mints the device tokens with
+      Cognito custom authentication when the device polls.
+    - **Federated users** (SAML, OIDC or social sign-in, not linked to a local user) also send
+      `authorization_code` and `code_verifier`. The app gets the code from the Cognito `/oauth2/authorize`
+      endpoint for the **device** client with PKCE. The API exchanges the code during approval.
+
+    The API decides the user type from the `cognito:groups` claim: Cognito adds unlinked federated users
+    to the `<userPoolId>_<IdP name>` group.
+
+    Errors from this API use `{"error", "error_description"}` (RFC 6749 section 5.2). Errors that API Gateway
+    returns before the request reaches the API, such as a missing token or throttling, use `{"message"}`.
+
+    This file documents the contract. The routes are created by `template.yaml`, so keep the two in step.
+servers:
+  - url: https://{apiId}.execute-api.{region}.amazonaws.com
+    variables:
+      apiId:
+        default: abcdef1234
+      region:
+        default: us-east-1
+
+# Every operation needs a signed-in user's Cognito access token, except the two device endpoints.
+# Those opt out below with `security: []`, as RFC 8628 requires.
+security:
+  - cognitoAccessToken: []
+
+tags:
+  - name: Device
+    description: Called by the input-constrained device. No user sign-in.
+  - name: User
+    description: Called by the app where the user is signed in.
+
+paths:
+  /device/code:
+    post:
+      tags: [Device]
+      operationId: requestDeviceCode
+      # Public by design (RFC 8628, section 3). The device is a public OAuth client with no user and no
+      # secret, so it identifies itself only with client_id, which the API checks against the device client.
+      # Abuse is limited by API Gateway throttling. The code is useless until a signed-in user approves it.
+      # checkov:skip=CKV_OPENAPI_5: Public by design. RFC 8628 device endpoints have no user sign-in.
+      # kics-scan ignore-line
+      security: []
+      summary: Request a device code and a user code (RFC 8628 section 3.1)
+      description: |
+        If `device_id` is set, the new code replaces the previous code of that device. The previous code then
+        returns `expired_token`.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/DeviceCodeRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceCodeRequest'
+      responses:
+        '200':
+          description: Codes issued
+          headers:
+            Cache-Control:
+              description: Responses that carry codes or tokens must not be cached (RFC 6749 section 5.1).
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceCodeResponse'
+        '400':
+          description: A field is missing or malformed (`invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Unknown `client_id` (`invalid_client`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Throttled by API Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayError'
+        '500':
+          description: Unexpected failure (`server_error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Retry shortly (`temporarily_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          description: Any other failure. The body follows the same `error` format as the codes above.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /device/token:
+    post:
+      tags: [Device]
+      operationId: pollDeviceToken
+      # Public by design (RFC 8628, section 3.4). The device proves possession of the 256-bit device_code.
+      # checkov:skip=CKV_OPENAPI_5: Public by design. RFC 8628 device endpoints have no user sign-in.
+      # kics-scan ignore-line
+      security: []
+      summary: Exchange the device code for tokens (RFC 8628 section 3.4)
+      description: |
+        Poll no faster than `interval` seconds. After `slow_down`, wait 5 seconds longer for this and all later polls.
+        Stop polling on any error other than `authorization_pending` and `slow_down`.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '200':
+          description: The user approved the request. Each device code returns tokens once.
+          headers:
+            Cache-Control:
+              description: Responses that carry codes or tokens must not be cached (RFC 6749 section 5.1).
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          description: |
+            Not ready or not possible. The `error` field is one of:
+            `authorization_pending`, `slow_down`, `access_denied`, `expired_token`, `invalid_grant`,
+            `unsupported_grant_type`, `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                pending:
+                  value: { error: authorization_pending, error_description: The user has not approved the request yet }
+                slowDown:
+                  value: { error: slow_down, error_description: Polling too frequently }
+                denied:
+                  value: { error: access_denied, error_description: The user denied the request }
+                expired:
+                  value: { error: expired_token, error_description: The device code has expired }
+        '401':
+          description: Unknown `client_id` (`invalid_client`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Throttled by API Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayError'
+        '500':
+          description: Unexpected failure (`server_error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Retry shortly (`temporarily_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          description: Any other failure. The body follows the same `error` format as the codes above.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /device/authorize:
+    post:
+      tags: [User]
+      operationId: approveDevice
+      summary: Approve the device that shows this user code
+      security:
+        - cognitoAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApproveRequest'
+            examples:
+              native:
+                summary: Native user
+                value: { user_code: WDJB-MJHT, device_name: Living room TV }
+              federated:
+                summary: Federated user
+                value:
+                  user_code: WDJB-MJHT
+                  device_name: Living room TV
+                  authorization_code: 7a3c1e2f-4b5d-4c6e-8f90-1a2b3c4d5e6f
+                  code_verifier: dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+      responses:
+        '200':
+          description: >-
+            Approved. The device receives tokens for the signed-in user on its next poll.
+            For federated users, the authorization code was exchanged successfully.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovedResponse'
+        '400':
+          description: A field is missing or malformed, or the authorization code was rejected (`invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            Missing or invalid token. API Gateway answers with `{"message": "Unauthorized"}`. A valid ID token
+            instead of an access token reaches the API, which answers with `{"error": "unauthorized"}`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/GatewayError'
+                  - $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            Federated users only: the authorization code was issued to a different user than the approver
+            (`access_denied`). The tokens from that code are revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            The user code is unknown, expired, ambiguous or already decided (`invalid_user_code`).
+            One error covers all cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Throttled by API Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayError'
+        '500':
+          description: Unexpected failure (`server_error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Retry shortly (`temporarily_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          description: Any other failure. The body follows the same `error` format as the codes above.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /device/deny:
+    post:
+      tags: [User]
+      operationId: denyDevice
+      summary: Reject the device that shows this user code
+      security:
+        - cognitoAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DenyRequest'
+      responses:
+        '200':
+          description: Denied. The device receives `access_denied`. No authorization code is needed for any user type.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedResponse'
+        '400':
+          description: A field is missing or malformed (`invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: >-
+            Missing or invalid token. API Gateway answers with `{"message": "Unauthorized"}`. A valid ID token
+            instead of an access token reaches the API, which answers with `{"error": "unauthorized"}`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/GatewayError'
+                  - $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            The user code is unknown, expired, ambiguous or already decided (`invalid_user_code`).
+            One error covers all cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Throttled by API Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayError'
+        '500':
+          description: Unexpected failure (`server_error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          description: Any other failure. The body follows the same `error` format as the codes above.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    cognitoAccessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        Cognito access token (not the ID token) issued to the phone app client.
+        Tokens issued to the device client are rejected.
+
+  schemas:
+    DeviceCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [client_id]
+      properties:
+        client_id:
+          $ref: '#/components/schemas/ClientId'
+        device_id:
+          type: string
+          description: Stable device identifier. At most one code is active per device.
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._:-]{1,128}$'
+        device_name:
+          $ref: '#/components/schemas/DeviceName'
+
+    DeviceCodeResponse:
+      type: object
+      additionalProperties: false
+      required: [device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval]
+      properties:
+        device_code:
+          $ref: '#/components/schemas/DeviceCode'
+        user_code:
+          type: string
+          description: Eight characters from an alphabet without 0, 1, I and O, shown as two groups of four.
+          maxLength: 9
+          pattern: '^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$'
+          example: WDJB-MJHT
+        verification_uri:
+          type: string
+          format: uri
+          maxLength: 2048
+          pattern: '^https://\S+$'
+          example: https://example.com/device
+        verification_uri_complete:
+          type: string
+          format: uri
+          description: Includes the user code. Suitable for a QR code.
+          maxLength: 2048
+          pattern: '^https://\S+\?user_code=[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$'
+          example: https://example.com/device?user_code=WDJB-MJHT
+        expires_in:
+          type: integer
+          format: int32
+          minimum: 60
+          maximum: 1800
+          example: 300
+        interval:
+          type: integer
+          format: int32
+          description: Minimum seconds between polls.
+          minimum: 1
+          maximum: 60
+          example: 5
+
+    TokenRequest:
+      type: object
+      additionalProperties: false
+      required: [grant_type, device_code, client_id]
+      properties:
+        grant_type:
+          type: string
+          enum: ['urn:ietf:params:oauth:grant-type:device_code']
+        device_code:
+          $ref: '#/components/schemas/DeviceCode'
+        client_id:
+          $ref: '#/components/schemas/ClientId'
+
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, id_token, refresh_token, token_type, expires_in]
+      properties:
+        access_token:
+          $ref: '#/components/schemas/Jwt'
+        id_token:
+          $ref: '#/components/schemas/Jwt'
+        refresh_token:
+          type: string
+          description: >-
+            Opaque to the device. Cognito issues it in JWE compact format (five dot-separated parts).
+            Refresh it directly with Cognito (InitiateAuth with REFRESH_TOKEN_AUTH) using the device client ID.
+          maxLength: 8192
+          pattern: '^[A-Za-z0-9_-]*(\.[A-Za-z0-9_-]*){4}$'
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          format: int32
+          description: Lifetime of the access token in seconds.
+          minimum: 300
+          maximum: 86400
+
+    DenyRequest:
+      type: object
+      additionalProperties: false
+      required: [user_code]
+      properties:
+        user_code:
+          $ref: '#/components/schemas/UserCodeInput'
+
+    ApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [user_code]
+      properties:
+        user_code:
+          $ref: '#/components/schemas/UserCodeInput'
+        device_name:
+          $ref: '#/components/schemas/DeviceName'
+        authorization_code:
+          type: string
+          maxLength: 512
+          pattern: '^[A-Za-z0-9._~-]+$'
+          description: >-
+            Federated users only, and required for them. The code from `/oauth2/authorize` with
+            `client_id` set to the device client and the deployment's `FederatedRedirectUri`.
+            Native users must not send it.
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._~-]+$'
+          description: Federated users only, and required for them. The PKCE verifier for `authorization_code` (RFC 7636).
+
+    ApprovedResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [approved]
+
+    DeniedResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [denied]
+
+    ClientId:
+      type: string
+      description: The device app client ID (stack output `DeviceClientId`).
+      maxLength: 128
+      pattern: '^[A-Za-z0-9]{1,128}$'
+
+    DeviceCode:
+      type: string
+      description: Secret. Keep it on the device and do not display it. The API issues 43 URL-safe characters.
+      maxLength: 128
+      pattern: '^[A-Za-z0-9_-]{16,128}$'
+      example: 5Zt0kYqk8q3wXH7mJ1x9r2H0pQe6c8yQvM2nD4aB7sU
+
+    DeviceName:
+      type: string
+      description: Name shown to the user when they approve. Control characters are removed.
+      maxLength: 64
+      pattern: '^[^\x00-\x1F\x7F]{1,64}$'
+
+    UserCodeInput:
+      type: string
+      description: >-
+        Case-insensitive. Spaces and dashes are ignored. Anything that is not a valid code after
+        normalization returns `invalid_user_code`.
+      maxLength: 32
+      pattern: '^[A-Za-z0-9 -]{1,32}$'
+      example: WDJB-MJHT
+
+    Jwt:
+      type: string
+      description: A JSON Web Token in compact form.
+      maxLength: 8192
+      pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum:
+            - invalid_request
+            - invalid_client
+            - invalid_grant
+            - unsupported_grant_type
+            - authorization_pending
+            - slow_down
+            - access_denied
+            - expired_token
+            - invalid_user_code
+            - unauthorized
+            - temporarily_unavailable
+            - server_error
+        error_description:
+          type: string
+          maxLength: 512
+          pattern: '^[\x20-\x7E]*$'
+
+    GatewayError:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+          description: Set by API Gateway, for example `Unauthorized` or `Too Many Requests`.
+          maxLength: 256
+          pattern: '^[\x20-\x7E]*$'

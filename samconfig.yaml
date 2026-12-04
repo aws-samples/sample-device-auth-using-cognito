@@ -1,0 +1,52 @@
+version: 0.1
+
+# Deploy with:  npm run build  and then  sam deploy --config-env dev
+#
+# SAM reads only the section for the environment you name. It does not inherit the `default` section,
+# so every setting that a deployment needs is repeated in `dev` and `prod`.
+#
+# Replace VerificationUri before the first deploy. It is the page or app link that the user opens to check the code.
+
+default:
+  global:
+    parameters:
+      region: us-east-1
+  build:
+    parameters:
+      cached: true
+      parallel: true
+
+dev:
+  deploy:
+    parameters:
+      stack_name: cognito-device-auth-dev
+      region: us-east-1
+      capabilities: CAPABILITY_IAM
+      resolve_s3: true
+      confirm_changeset: true
+      fail_on_empty_changeset: false
+      parameter_overrides: >-
+        Environment=dev
+        VerificationUri=https://example.com/device
+        LogRetentionDays=7
+
+prod:
+  deploy:
+    parameters:
+      stack_name: cognito-device-auth-prod
+      region: us-east-1
+      capabilities: CAPABILITY_IAM
+      resolve_s3: true
+      confirm_changeset: true
+      fail_on_empty_changeset: false
+      parameter_overrides: >-
+        Environment=prod
+        VerificationUri=https://example.com/device
+        LogRetentionDays=90
+        DeviceAccessTokenMinutes=60
+        DeviceRefreshTokenDays=30
+
+# To enable federated users, create the identity providers in the user pool first, then add these to
+# parameter_overrides:
+#   FederatedIdentityProviders=Google CognitoDomainPrefix=my-device-auth-dev
+#   FederatedRedirectUri=myapp://device-pair PhoneCallbackUrls=myapp://signin

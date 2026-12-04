@@ -1,0 +1,15 @@
+node_modules/
+.aws-sam/
+dist/
+coverage/
+*.log
+.DS_Store
+.env
+.env.*
+samconfig.local.yaml
+
+*_vulnerabilities_*.csv
+
+# Security scan artifacts
+.ash/
+.holmes/

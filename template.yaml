@@ -1,0 +1,785 @@
+# kics-scan disable=cb2f612b-ed42-4ff5-9fb9-255c73d39a18
+# Disabled above: "Serverless Function Without Dead Letter Queue". A dead-letter queue applies to asynchronous
+# invocations. Every function here is invoked synchronously (API Gateway or Cognito), so failures return to the caller.
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  OAuth 2.0 Device Authorization Grant (RFC 8628) for Amazon Cognito.
+  Cognito custom authentication issues the tokens, DynamoDB holds the pending requests,
+  and an API Gateway HTTP API exposes the device and user endpoints.
+
+# The federation parameters default to '' and are used only inside !If [HasFederation, ...].
+# The FederationIsComplete rule rejects empty values when federation is on. cfn-lint still checks
+# the '' defaults against those properties (W1030, W1033), and it reports the warnings on the
+# parameters, where they can't be suppressed one by one. Error-level checks still run.
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks: [W1030, W1033]
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+    Description: >-
+      prod turns on deletion protection for the user pool and table and point-in-time recovery for the table.
+      dev also lets the phone client sign in with ADMIN_USER_PASSWORD_AUTH, which the sample tests use.
+  VerificationUri:
+    Type: String
+    AllowedPattern: '^https://\S+$'
+    Description: >-
+      HTTPS page or app link where the user checks the code. It is returned to the device as
+      verification_uri, and the device shows it as text or a QR code.
+  DeviceCodeTtlSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 1800
+    Description: How long a device code and user code stay valid.
+  PollIntervalSeconds:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 60
+    Description: Minimum seconds between token requests from a device. Faster polling receives slow_down.
+  CleanupTtlSeconds:
+    Type: Number
+    Default: 86400
+    MinValue: 60
+    MaxValue: 604800
+    Description: How long a finished or expired record stays in the table before DynamoDB removes it.
+  DeviceAccessTokenMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 1440
+  DeviceRefreshTokenDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 3650
+  ApiRateLimit:
+    Type: Number
+    Default: 50
+    Description: Steady-state requests per second allowed on every route.
+  ApiBurstLimit:
+    Type: Number
+    Default: 100
+    Description: Burst requests allowed on every route.
+  AuthorizeRateLimit:
+    Type: Number
+    Default: 10
+    Description: >-
+      Requests per second allowed on POST /device/authorize and /device/deny. This limit is shared by all users.
+      Add an AWS WAF rate-based rule for a per-client limit.
+  AuthorizeBurstLimit:
+    Type: Number
+    Default: 20
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  # Federated users (SAML, OIDC, social) who are not linked to a local Cognito user.
+  # Leave FederatedIdentityProviders empty for native users only.
+  FederatedIdentityProviders:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[\w ._:-]*(,[\w ._:-]+)*$'
+    Description: >-
+      Comma-separated names of identity providers that already exist in the user pool, for example
+      "Google,CorpSAML". Setting this turns on the federated path. Create the providers first; see the README.
+  CognitoDomainPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?$'
+    Description: Prefix for the Cognito domain (https://<prefix>.auth.<region>.amazoncognito.com). Required with federation.
+  FederatedRedirectUri:
+    Type: String
+    Default: ''
+    Description: >-
+      Redirect URI on the device client that the user's app uses to get an authorization code for the device,
+      for example myapp://device-pair. Required with federation.
+  PhoneCallbackUrls:
+    Type: String
+    Default: ''
+    Description: >-
+      Comma-separated sign-in callback URLs for the phone client, so federated users can sign in to the
+      approving app. Required with federation.
+
+Rules:
+  FederationIsComplete:
+    RuleCondition: !Not [!Equals [!Ref FederatedIdentityProviders, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CognitoDomainPrefix, '']]
+        AssertDescription: CognitoDomainPrefix is required when FederatedIdentityProviders is set.
+      - Assert: !Not [!Equals [!Ref FederatedRedirectUri, '']]
+        AssertDescription: FederatedRedirectUri is required when FederatedIdentityProviders is set.
+      - Assert: !Not [!Equals [!Ref PhoneCallbackUrls, '']]
+        AssertDescription: PhoneCallbackUrls is required when FederatedIdentityProviders is set.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsDev: !Equals [!Ref Environment, dev]
+  HasFederation: !Not [!Equals [!Ref FederatedIdentityProviders, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    Timeout: 10
+    MemorySize: 256
+    # Tracing and Tags are set on each function below. Static analysis tools do not read this Globals section.
+    # Variables that the Cognito triggers may share. USER_POOL_ID and DEVICE_CLIENT_ID are set per API
+    # function instead, because the triggers are part of the user pool and cannot refer to it.
+    Environment:
+      Variables:
+        NODE_OPTIONS: --enable-source-maps
+        DEVICE_AUTH_TABLE: !Ref DeviceAuthTable
+        VERIFICATION_URI: !Ref VerificationUri
+        DEVICE_CODE_TTL_SECONDS: !Ref DeviceCodeTtlSeconds
+        POLL_INTERVAL_SECONDS: !Ref PollIntervalSeconds
+        CLEANUP_TTL_SECONDS: !Ref CleanupTtlSeconds
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Data
+  # ---------------------------------------------------------------------------
+  DeviceAuthTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: userCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: userCode-index
+          KeySchema:
+            - AttributeName: userCode
+              KeyType: HASH
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, expiresAt]
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      SSESpecification:
+        SSEEnabled: true
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_28
+            comment: >-
+              Point-in-time recovery is on when Environment is prod (the condition IsProd). Device codes expire
+              within minutes, so dev and test stacks do not need it.
+
+  # ---------------------------------------------------------------------------
+  # Amazon Cognito
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      DeletionProtection: !If [IsProd, ACTIVE, INACTIVE]
+      # Self sign-up is off: only administrators create users. With sign-up on, anyone could get a phone-client token,
+      # which is all /device/authorize and /device/deny need. Federated users are still created on their first sign-in.
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      # These triggers run for every CUSTOM_AUTH sign-in in this pool. Tokens are issued only after
+      # VerifyAuthChallengeResponse redeems an approved device code, and only the device client enables
+      # ALLOW_CUSTOM_AUTH. See docs/security.md before adding other custom authentication flows to this pool.
+      LambdaConfig:
+        DefineAuthChallenge: !GetAtt DefineAuthChallengeFunction.Arn
+        CreateAuthChallenge: !GetAtt CreateAuthChallengeFunction.Arn
+        VerifyAuthChallengeResponse: !GetAtt VerifyAuthChallengeResponseFunction.Arn
+
+  # Used by the device after pairing, to refresh tokens. Public client: a device cannot keep a secret.
+  # Only the custom flow and refresh are enabled, so this client cannot sign in with a password.
+  DeviceClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${AWS::StackName}-device'
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_CUSTOM_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      AccessTokenValidity: !Ref DeviceAccessTokenMinutes
+      IdTokenValidity: !Ref DeviceAccessTokenMinutes
+      RefreshTokenValidity: !Ref DeviceRefreshTokenDays
+      # Federated path: the user's app runs the authorization code grant with PKCE against this client,
+      # so federated users get device-client tokens just like native users. Only the federated IdPs are
+      # listed, so nobody can sign in to this client with a password through managed login.
+      AllowedOAuthFlowsUserPoolClient: !If [HasFederation, true, !Ref AWS::NoValue]
+      AllowedOAuthFlows: !If [HasFederation, [code], !Ref AWS::NoValue]
+      AllowedOAuthScopes: !If [HasFederation, [openid, aws.cognito.signin.user.admin], !Ref AWS::NoValue]
+      CallbackURLs: !If [HasFederation, [!Ref FederatedRedirectUri], !Ref AWS::NoValue]
+      SupportedIdentityProviders: !If [HasFederation, !Split [',', !Ref FederatedIdentityProviders], !Ref AWS::NoValue]
+
+  # Used by the signed-in app (phone, web) that approves the device. Replace it with your own app client if you
+  # already have one, and list that client in the authorizer audience below.
+  PhoneClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${AWS::StackName}-phone'
+      GenerateSecret: false
+      ExplicitAuthFlows: !If
+        - IsDev
+        - [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+        - [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      # Lets federated users sign in to the approving app through managed login.
+      AllowedOAuthFlowsUserPoolClient: !If [HasFederation, true, !Ref AWS::NoValue]
+      AllowedOAuthFlows: !If [HasFederation, [code], !Ref AWS::NoValue]
+      AllowedOAuthScopes: !If [HasFederation, [openid, email, profile, aws.cognito.signin.user.admin], !Ref AWS::NoValue]
+      CallbackURLs: !If [HasFederation, !Split [',', !Ref PhoneCallbackUrls], !Ref AWS::NoValue]
+      SupportedIdentityProviders: !If
+        - HasFederation
+        - !Split [',', !Sub 'COGNITO,${FederatedIdentityProviders}']
+        - !Ref AWS::NoValue
+
+  # Hosts /oauth2/authorize, /oauth2/token and /oauth2/revoke for the federated path.
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: HasFederation
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  # Encrypts the environment variables of all Lambda functions. The account can manage the key, and can
+  # encrypt and decrypt with it only through Lambda.
+  EnvKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub '${AWS::StackName} device authorization: Lambda environment variables'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowKeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:Describe*
+              - kms:Get*
+              - kms:List*
+              - kms:Enable*
+              - kms:Disable*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:RetireGrant
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:RotateKeyOnDemand
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: '*'
+          # Lambda uses the deployer's permissions to create a grant and encrypt the variables, and the
+          # reader's permissions to show them in the console. Only calls made through Lambda qualify.
+          - Sid: AllowLambdaEnvironmentEncryption
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:CreateGrant
+              - kms:Encrypt
+              - kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:ViaService': !Sub 'lambda.${AWS::Region}.amazonaws.com'
+
+  # Seals federated tokens between approval and collection by the device (envelope encryption).
+  # The account can manage the key but not use it. Only the authorize role can create data keys and
+  # only the token role can decrypt them, and both only for device code records.
+  TokenKey:
+    Type: AWS::KMS::Key
+    Condition: HasFederation
+    Properties:
+      Description: !Sub '${AWS::StackName} device authorization: federated token sealing'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowKeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:Describe*
+              - kms:Get*
+              - kms:List*
+              - kms:Enable*
+              - kms:Disable*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:RetireGrant
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:RotateKeyOnDemand
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: '*'
+          - Sid: AllowFederatedTokenSealing
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt DeviceAuthorizeFunctionRole.Arn
+            Action: kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringLike:
+                'kms:EncryptionContext:recordKey': 'CODE#*'
+          - Sid: AllowFederatedTokenOpening
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt DeviceTokenFunctionRole.Arn
+            Action: kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringLike:
+                'kms:EncryptionContext:recordKey': 'CODE#*'
+
+  # ---------------------------------------------------------------------------
+  # Cognito custom authentication triggers
+  # ---------------------------------------------------------------------------
+  DefineAuthChallengeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Cognito DefineAuthChallenge trigger for the device flow.
+      CodeUri: .
+      Handler: define-auth-challenge.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref DefineAuthChallengeLogGroup
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/triggers/define-auth-challenge.ts]
+
+  CreateAuthChallengeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Cognito CreateAuthChallenge trigger for the device flow.
+      CodeUri: .
+      Handler: create-auth-challenge.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref CreateAuthChallengeLogGroup
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/triggers/create-auth-challenge.ts]
+
+  VerifyAuthChallengeResponseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Cognito VerifyAuthChallengeResponse trigger. Redeems the approved device code.
+      CodeUri: .
+      Handler: verify-auth-challenge-response.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref VerifyAuthChallengeLogGroup
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt DeviceAuthTable.Arn
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/triggers/verify-auth-challenge-response.ts]
+
+  DefineAuthChallengePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DefineAuthChallengeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  CreateAuthChallengePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CreateAuthChallengeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  VerifyAuthChallengeResponsePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref VerifyAuthChallengeResponseFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # ---------------------------------------------------------------------------
+  # API
+  # ---------------------------------------------------------------------------
+  DeviceApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Description: Device Authorization Grant endpoints
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiRateLimit
+        ThrottlingBurstLimit: !Ref ApiBurstLimit
+      RouteSettings:
+        'POST /device/authorize':
+          ThrottlingRateLimit: !Ref AuthorizeRateLimit
+          ThrottlingBurstLimit: !Ref AuthorizeBurstLimit
+        'POST /device/deny':
+          ThrottlingRateLimit: !Ref AuthorizeRateLimit
+          ThrottlingBurstLimit: !Ref AuthorizeBurstLimit
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        # No query strings, headers or bodies: they can contain codes and tokens.
+        Format: >-
+          {"requestId":"$context.requestId","sourceIp":"$context.identity.sourceIp","requestTime":"$context.requestTime","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage","authorizerError":"$context.authorizer.error"}
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              # Only the phone client. Tokens issued to devices cannot approve other devices.
+              audience:
+                - !Ref PhoneClient
+
+  DeviceCodeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: POST /device/code. Issues a device code and user code.
+      CodeUri: .
+      Handler: device-code.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref DeviceCodeLogGroup
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+          DEVICE_CLIENT_ID: !Ref DeviceClient
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt DeviceAuthTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub '${DeviceAuthTable.Arn}/index/userCode-index'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DeviceApi
+            Method: POST
+            Path: /device/code
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/device-code.ts]
+
+  DeviceTokenFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: POST /device/token. The device polls here and receives Cognito tokens after approval.
+      CodeUri: .
+      Handler: device-token.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref DeviceTokenLogGroup
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+          DEVICE_CLIENT_ID: !Ref DeviceClient
+          COGNITO_DOMAIN: !If [HasFederation, !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com', !Ref AWS::NoValue]
+          FEDERATED_REDIRECT_URI: !If [HasFederation, !Ref FederatedRedirectUri, !Ref AWS::NoValue]
+          TOKEN_KMS_KEY_ID: !If [HasFederation, !GetAtt TokenKey.Arn, !Ref AWS::NoValue]
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt DeviceAuthTable.Arn
+            # Native path: mint tokens with CUSTOM_AUTH.
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminInitiateAuth
+                - cognito-idp:AdminRespondToAuthChallenge
+              Resource: !GetAtt UserPool.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DeviceApi
+            Method: POST
+            Path: /device/token
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/device-token.ts]
+
+  DeviceAuthorizeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: POST /device/authorize. A signed-in user approves a device.
+      CodeUri: .
+      Handler: device-authorize.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref DeviceAuthorizeLogGroup
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+          DEVICE_CLIENT_ID: !Ref DeviceClient
+          COGNITO_DOMAIN: !If [HasFederation, !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com', !Ref AWS::NoValue]
+          FEDERATED_REDIRECT_URI: !If [HasFederation, !Ref FederatedRedirectUri, !Ref AWS::NoValue]
+          TOKEN_KMS_KEY_ID: !If [HasFederation, !GetAtt TokenKey.Arn, !Ref AWS::NoValue]
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt DeviceAuthTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub '${DeviceAuthTable.Arn}/index/userCode-index'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DeviceApi
+            Method: POST
+            Path: /device/authorize
+            Auth:
+              Authorizer: CognitoJwt
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/device-authorize.ts]
+
+  DeviceDenyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: POST /device/deny. A signed-in user rejects a device.
+      CodeUri: .
+      Handler: device-deny.handler
+      KmsKeyArn: !GetAtt EnvKey.Arn
+      Tracing: Active
+      Tags:
+        Project: cognito-device-authorization-grant
+      LoggingConfig:
+        LogGroup: !Ref DeviceDenyLogGroup
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+          DEVICE_CLIENT_ID: !Ref DeviceClient
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt DeviceAuthTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub '${DeviceAuthTable.Arn}/index/userCode-index'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DeviceApi
+            Method: POST
+            Path: /device/deny
+            Auth:
+              Authorizer: CognitoJwt
+    Metadata:
+      BuildMethod: esbuild
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              A dead-letter queue applies to asynchronous invocations. This function is invoked
+              synchronously (by API Gateway or Cognito), so failures return to the caller.
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        External: ['@aws-sdk/*']
+        EntryPoints: [src/handlers/device-deny.ts]
+
+  # ---------------------------------------------------------------------------
+  # Logs
+  # ---------------------------------------------------------------------------
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  DefineAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  CreateAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  VerifyAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  DeviceCodeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  DeviceTokenLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  DeviceAuthorizeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  DeviceDenyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the device authorization API
+    Value: !Sub 'https://${DeviceApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  UserPoolId:
+    Value: !Ref UserPool
+  DeviceClientId:
+    Description: Client ID the device sends as client_id
+    Value: !Ref DeviceClient
+  PhoneClientId:
+    Description: Client ID of the app that approves devices
+    Value: !Ref PhoneClient
+  TableName:
+    Value: !Ref DeviceAuthTable
+  CognitoDomain:
+    Condition: HasFederation
+    Description: Base URL for /oauth2/authorize. The user's app requests the device authorization code here.
+    Value: !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
